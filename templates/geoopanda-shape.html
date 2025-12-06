@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Streaming Geo Layers + Contours</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+
+  <!-- Leaflet & Drawing -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet-draw/dist/leaflet.draw.css" />
+
+  <style>
+    html, body, #map { height: 100%; margin: 0; padding: 0; }
+    #map { position: relative; z-index: 0; }
+
+    #infoBox {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      width: 320px;
+      background: rgba(255, 255, 255, 0.95);
+      padding: 12px;
+      z-index: 1000;
+      font-family: sans-serif;
+      font-size: 14px;
+      border: 1px solid #ccc;
+      border-radius: 8px;
+      box-shadow: 0 2px 10px rgba(0,0,0,0.3);
+      max-height: 85vh;
+      overflow-y: auto;
+    }
+
+    label, select {
+      display: block;
+      width: 100%;
+      margin-top: 10px;
+    }
+
+    select, button {
+      padding: 8px;
+      font-size: 14px;
+      border: 1px solid #ccc;
+      border-radius: 5px;
+      background: #f1f1f1;
+    }
+
+    #status {
+      font-size: 14px;
+      font-weight: bold;
+      margin-top: 12px;
+    }
+
+    .chart { width: 100%; height: 60px; }
+
+    .leaflet-top.leaflet-left {
+      left: auto;
+      right: 10px;
+    }
+  </style>
+</head>
+<body>
+
+<div id="map"></div>
+
+<div id="infoBox">
+  <strong>🔎 Select Layer(s) to Stream:</strong>
+  <select id="layerSelect" multiple>
+    <option value="">-- Select layers --</option>
+  </select>
+
+  <label for="attributeSelect">🎯 Select Attribute for Contours:</label>
+  <select id="attributeSelect">
+    <option value="income">Income</option>
+    <option value="proximity">Proximity</option>
+  </select>
+
+  <div id="status">Waiting for shape...</div>
+</div>
+
+<!-- Scripts -->
+<script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+<script src="https://unpkg.com/leaflet-draw/dist/leaflet.draw.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@turf/turf@6/turf.min.js"></script>
+<script src="https://d3js.org/d3.v7.min.js"></script>
+
+<script>
+const map = L.map('map').setView([45.4, -75.7], 5);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(map);
+
+const drawnItems = new L.FeatureGroup().addTo(map);
+let resultFeatures = new L.LayerGroup().addTo(map);
+let currentPolygon = null;
+let currentStreams = {};
+
+const colorScale = d3.scaleOrdinal(d3.schemeCategory10);
+const statusBox = document.getElementById("status");
+const layerSelect = document.getElementById("layerSelect");
+const attrSelect = document.getElementById("attributeSelect");
+
+new L.Control.Draw({ edit: { featureGroup: drawnItems } }).addTo(map);
+
+// Fetch available layers
+fetch('/layer_list')
+  .then(res => res.json())
+  .then(data => {
+    data.forEach(name => {
+      const opt = document.createElement('option');
+      opt.value = name;
+      opt.innerText = name;
+      layerSelect.appendChild(opt);
+    });
+  });
+
+// When shape drawn
+map.on(L.Draw.Event.CREATED, e => {
+  drawnItems.clearLayers();
+  resultFeatures.clearLayers();
+  currentPolygon = e.layer.toGeoJSON();
+  drawnItems.addLayer(e.layer);
+  statusBox.textContent = "✅ Shape drawn. Now select layers.";
+});
+
+// On layer change
+layerSelect.addEventListener('change', () => {
+  if (!currentPolygon) {
+    statusBox.textContent = "⚠️ Please draw a shape first.";
+    return;
+  }
+
+  const selectedLayers = Array.from(layerSelect.selectedOptions).map(opt => opt.value);
+  if (!selectedLayers.length) {
+    statusBox.textContent = "❗ No layer selected.";
+    return;
+  }
+
+  Object.values(currentStreams).forEach(s => s.close());
+  currentStreams = {};
+  resultFeatures.clearLayers();
+  statusBox.textContent = "⏳ Streaming features...";
+
+  const attr = attrSelect.value;
+  let completedStreams = 0;
+  let layerData = {};
+
+  selectedLayers.forEach((layerName, i) => {
+    const layerColor = colorScale(i);
+    layerData[layerName] = [];
+
+    const stream = new EventSource(`/stream_layer?name=${encodeURIComponent(layerName)}`);
+
+    stream.onmessage = event => {
+      if (event.lastEventId === "end") {
+        stream.close();
+        drawContours(layerData[layerName], attr, layerColor);
+        completedStreams++;
+        if (completedStreams === selectedLayers.length) {
+          statusBox.textContent = "✅ Done streaming all layers.";
+        }
+        return;
+      }
+
+      const feature = JSON.parse(event.data);
+      if (turf.booleanIntersects(currentPolygon, feature)) {
+        layerData[layerName].push(feature);
+
+        const chartId = `chart-${Math.random().toString(36).substr(2, 9)}`;
+
+        const layer = L.geoJSON(feature, {
+          style: {
+            color: layerColor,
+            weight: 2,
+            fillColor: layerColor,
+            fillOpacity: 0.3
+          }
+        }).bindPopup(`
+          <div>
+            ${Object.entries(feature.properties || {}).map(([k, v]) => `<b>${k}</b>: ${v}`).join("<br>")}
+            <div id="${chartId}" class="chart"></div>
+          </div>
+        `);
+
+        layer.on('popupopen', () => {
+          const data = Object.values(feature.properties || {}).filter(v => typeof v === 'number');
+          const svg = d3.select(`#${chartId}`).append("svg").attr("width", "100%").attr("height", 60);
+          const width = 260, height = 60;
+          const x = d3.scaleBand().domain(data.map((_, i) => i)).range([0, width]).padding(0.2);
+          const y = d3.scaleLinear().domain([0, d3.max(data)]).range([height, 0]);
+
+          svg.selectAll("rect")
+            .data(data)
+            .enter().append("rect")
+            .attr("x", (_, i) => x(i))
+            .attr("y", d => y(d))
+            .attr("width", x.bandwidth())
+            .attr("height", d => height - y(d))
+            .attr("fill", layerColor);
+        });
+
+        layer.addTo(resultFeatures);
+      }
+    };
+
+    stream.onerror = () => {
+      console.error(`Stream error for ${layerName}`);
+      stream.close();
+      completedStreams++;
+      if (completedStreams === selectedLayers.length) {
+        statusBox.textContent = "✅ Done streaming all layers (with some errors).";
+      }
+    };
+
+    currentStreams[layerName] = stream;
+  });
+});
+
+// Generate contour lines
+function drawContours(features, attr, color) {
+  const points = features
+    .filter(f => f.properties && typeof f.properties[attr] === 'number')
+    .map(f => {
+      const coords = turf.centroid(f).geometry.coordinates;
+      return {
+        lat: coords[1],
+        lng: coords[0],
+        value: f.properties[attr]
+      };
+    });
+
+  if (points.length < 3) return;
+
+  const width = 100, height = 100;
+  const grid = Array.from({ length: height }, () => Array(width).fill(0));
+
+  points.forEach(p => {
+    const x = Math.floor((p.lng + 180) / 360 * width);
+    const y = Math.floor((90 - p.lat) / 180 * height);
+    if (grid[y] && grid[y][x] !== undefined) grid[y][x] = p.value;
+  });
+
+  const thresholds = d3.range(
+    d3.min(points, p => p.value),
+    d3.max(points, p => p.value),
+    (d3.max(points, p => p.value) - d3.min(points, p => p.value)) / 6
+  );
+
+  const contours = d3.contours()
+    .size([width, height])
+    .thresholds(thresholds)(grid.flat());
+
+  contours.forEach(contour => {
+    const coords = contour.coordinates.map(ring =>
+      ring.map(r =>
+        r.map(([x, y]) => [
+          (x / width) * 360 - 180,
+          90 - (y / height) * 180
+        ])
+      )
+    );
+    const geojson = turf.multiPolygon(coords);
+    L.geoJSON(geojson, {
+      style: {
+        color,
+        fillColor: color,
+        fillOpacity: 0.2,
+        weight: 1
+      }
+    }).addTo(resultFeatures);
+  });
+}
+</script>
+</body>
+</html>
